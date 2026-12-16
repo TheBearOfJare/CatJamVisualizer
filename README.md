@@ -40,8 +40,8 @@ pip install ".[windows]" pyinstaller
 pyinstaller --clean --noconfirm catjam_windows.spec
 ```
 
-The standalone tray app is output to `dist\CatJamVisualizer\CatJamVisualizer.exe`. You can also trigger `.github/workflows/build-windows.yml` in GitHub Actions to produce `CatJamVisualizer-Windows-x64.zip`.
-
+The standalone tray app is output to dist\CatJamVisualizer\CatJamVisualizer.exe
+Release zips for windows are also availible in the releases tab
 ## Controls
 
 - **Left-drag**: Move the cat anywhere on screen (uses native Wayland/X11/Windows window move when supported)
