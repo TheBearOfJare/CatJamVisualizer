@@ -1,6 +1,6 @@
 # CatJam Visualizer
 
-A transparent, beat-synced CatJam desktop overlay for **Linux (PipeWire)** and **Windows (WASAPI loopback)** that automatically syncs the the cat to real time to playing system audio.
+A transparent, beat-synced CatJam desktop overlay for **Linux (PipeWire)** and **Windows (WASAPI loopback)** that automatically syncs the the cat to real time playing system audio.
 
 ## Features
 
