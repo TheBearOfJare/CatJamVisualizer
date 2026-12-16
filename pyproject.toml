@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "catjam-visualizer"
+version = "0.2.0"
+description = "Cross-platform CatJam beat-synced transparent desktop visualizer for PipeWire (Linux) and WASAPI (Windows)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "PyQt6>=6.6",
+]
+
+[project.optional-dependencies]
+windows = [
+    "PyAudioWPatch>=0.2.12.6",
+    "imageio-ffmpeg>=0.5.1",
+]
+
+[project.scripts]
+catjam-visualizer = "catjam_visualizer.visualizer:main"
+catjam-analyze = "catjam_visualizer.cat_analyzer:_main"
+
+[project.gui-scripts]
+catjam-visualizer-gui = "catjam_visualizer.visualizer:main"
+
+[tool.setuptools.packages.find]
+include = ["catjam_visualizer*"]
+
+[tool.setuptools.package-data]
+catjam_visualizer = ["assets/*"]

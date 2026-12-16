@@ -1,0 +1,33 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Packaging & PyInstaller build outputs
+build/
+dist/
+*.egg-info/
+.eggs/
+*.whl
+*.zip
+
+# Test audio / rendered test videos (keep bundled assets in catjam_visualizer/assets/)
+*.mp3
+*.wav
+*.flac
+*.ogg
+*.webm
+/*_verify*.mp4
+
+# Editor / OS files
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

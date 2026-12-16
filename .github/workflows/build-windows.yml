@@ -1,0 +1,39 @@
+name: Build Windows Distribution
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install ".[windows]" pyinstaller
+
+      - name: Build Windows tray bundle
+        run: |
+          pyinstaller --clean --noconfirm catjam_windows.spec
+
+      - name: Zip distribution
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/CatJamVisualizer/* -DestinationPath CatJamVisualizer-Windows-x64.zip
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CatJamVisualizer-Windows-x64
+          path: CatJamVisualizer-Windows-x64.zip
