@@ -1,0 +1,479 @@
+"""Real-time audio tempo and beat-phase tracker for PipeWire and audio files."""
+
+from __future__ import annotations
+
+import subprocess
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+
+@dataclass
+class BeatState:
+    bpm: float
+    beat_phase: float  # continuous beat count; integer crossings are audio beats
+    confidence: float  # 0..1 tempo/beat lock confidence
+    rms: float
+    is_silent: bool
+
+
+class RealtimeBeatTracker:
+    """Causal real-time tempo estimator + phase-locked beat oscillator."""
+
+    def __init__(
+        self,
+        sample_rate: int = 22050,
+        hop_size: int = 256,
+        win_size: int = 1024,
+        min_bpm: float = 65.0,
+        max_bpm: float = 175.0,
+        prior_bpm: float = 118.0,
+    ) -> None:
+        self.sr = int(sample_rate)
+        self.hop = int(hop_size)
+        self.win = int(win_size)
+        self.sr_env = self.sr / self.hop
+
+        self.hann = np.hanning(self.win).astype(np.float32)
+        freqs = np.fft.rfftfreq(self.win, 1.0 / self.sr)
+        self.b1 = (freqs >= 30.0) & (freqs < 160.0)
+        self.b2 = (freqs >= 160.0) & (freqs < 600.0)
+        self.b3 = (freqs >= 600.0) & (freqs < 5000.0)
+
+        self.min_lag = max(2, int(round(self.sr_env * 60.0 / max_bpm)))
+        self.max_lag = max(self.min_lag + 2, int(round(self.sr_env * 60.0 / min_bpm)))
+        self.lags = np.arange(self.min_lag, self.max_lag + 1)
+        bpms = 60.0 * self.sr_env / self.lags
+        self.tempo_prior = np.exp(-0.5 * (np.log2(bpms / prior_bpm) / 0.50) ** 2)
+
+        self._pcm_buf = np.zeros(0, dtype=np.float32)
+        self._prev_bands = np.zeros(3, dtype=np.float32)
+
+        # ~10 seconds of onset envelope history
+        max_env = int(10.0 * self.sr_env)
+        self._osf_raw = deque(maxlen=max_env)
+        self._osf = deque(maxlen=max_env)
+        self._local_mean_win = int(0.5 * self.sr_env)
+        self._env_frames_total = 0
+
+        self._bpm = 120.0
+        self._bpm_history: deque[float] = deque(maxlen=7)
+        self._beat_phase = 0.0
+        self._confidence = 0.0
+        self._rms = 0.0
+        self._silent_frames = 0
+        self._is_silent = True
+        self._last_update_wall = time.monotonic()
+        self._lock = threading.Lock()
+
+        self._tempo_update_interval = max(8, int(0.22 * self.sr_env))
+        self._phase_update_interval = max(4, int(0.08 * self.sr_env))
+
+    def process_audio(self, samples: np.ndarray, wall_time: float | None = None) -> BeatState:
+        """Ingest mono float32 PCM samples and update tempo & beat phase."""
+        if len(samples) == 0:
+            return self.get_state(wall_time)
+
+        now = time.monotonic() if wall_time is None else wall_time
+        samples = np.asarray(samples, dtype=np.float32).ravel()
+
+        with self._lock:
+            self._pcm_buf = np.concatenate([self._pcm_buf, samples])
+            new_env_frames = 0
+
+            while len(self._pcm_buf) >= self.win:
+                frame = self._pcm_buf[: self.win]
+                self._pcm_buf = self._pcm_buf[self.hop :]
+
+                rms = float(np.sqrt(np.mean(frame * frame)))
+                self._rms = 0.85 * self._rms + 0.15 * rms
+                if self._rms < 0.0025:
+                    self._silent_frames += 1
+                else:
+                    self._silent_frames = 0
+                self._is_silent = self._silent_frames > int(0.6 * self.sr_env)
+
+                spec = np.abs(np.fft.rfft(frame * self.hann))
+                e1 = float(np.log1p(20.0 * spec[self.b1].mean()))
+                e2 = float(np.log1p(20.0 * spec[self.b2].mean()))
+                e3 = float(np.log1p(20.0 * spec[self.b3].mean()))
+                bands = np.array([e1, e2, e3], dtype=np.float32)
+
+                diff = np.maximum(0.0, bands - self._prev_bands)
+                self._prev_bands = bands
+                raw_val = float(0.45 * diff[0] + 0.35 * diff[1] + 0.20 * diff[2])
+                self._osf_raw.append(raw_val)
+
+                # Local adaptive mean subtraction
+                tail = list(self._osf_raw)[-self._local_mean_win :]
+                local_m = float(np.mean(tail)) if tail else 0.0
+                self._osf.append(max(0.0, raw_val - local_m))
+
+                self._env_frames_total += 1
+                new_env_frames += 1
+
+                # Advance oscillator by 1 envelope hop
+                dt_hop = self.hop / self.sr
+                if not self._is_silent:
+                    self._beat_phase += dt_hop * (self._bpm / 60.0)
+
+                if self._env_frames_total % self._tempo_update_interval == 0:
+                    self._update_tempo()
+                if self._env_frames_total % self._phase_update_interval == 0:
+                    self._update_phase()
+
+            self._last_update_wall = now
+            return BeatState(
+                bpm=self._bpm,
+                beat_phase=self._beat_phase,
+                confidence=self._confidence,
+                rms=self._rms,
+                is_silent=self._is_silent,
+            )
+
+    def _update_tempo(self) -> None:
+        if self._is_silent or len(self._osf) < self.max_lag * 2:
+            self._confidence *= 0.85
+            return
+
+        seg = np.array(self._osf, dtype=np.float32)
+        seg_energy = float(np.std(seg))
+        if seg_energy < 1e-4:
+            self._confidence *= 0.8
+            return
+
+        seg_z = seg - float(seg.mean())
+        ac = np.correlate(seg_z, seg_z, mode="full")[len(seg_z) - 1 :]
+        ac0 = float(ac[0]) if ac[0] > 1e-9 else 1e-9
+        ac_norm = ac / ac0
+
+        scores = np.zeros(len(self.lags), dtype=np.float32)
+        for i, lag in enumerate(self.lags):
+            s = float(ac_norm[lag])
+            if 2 * lag < len(ac_norm):
+                s += 0.35 * max(0.0, float(ac_norm[2 * lag]))
+            scores[i] = max(0.0, s) * self.tempo_prior[i]
+
+        best_i = int(np.argmax(scores))
+        peak_score = float(scores[best_i])
+        mean_score = float(np.mean(scores)) + 1e-6
+        conf = float(np.clip((peak_score / mean_score - 1.2) / 2.5, 0.0, 1.0))
+
+        # Parabolic sub-lag interpolation
+        if 0 < best_i < len(scores) - 1:
+            y0, y1, y2 = float(scores[best_i - 1]), float(scores[best_i]), float(scores[best_i + 1])
+            denom = y0 - 2.0 * y1 + y2
+            delta = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-12 else 0.0
+            best_lag = float(self.lags[best_i]) + float(np.clip(delta, -0.5, 0.5))
+        else:
+            best_lag = float(self.lags[best_i])
+
+        bpm_raw = 60.0 * self.sr_env / best_lag
+        self._confidence = 0.7 * self._confidence + 0.3 * conf
+
+        if conf > 0.12:
+            # Hysteresis against sudden octave flips unless consistently strong
+            if len(self._bpm_history) >= 3:
+                med = float(np.median(self._bpm_history))
+                if abs(bpm_raw - med) > 0.25 * med and conf < 0.55:
+                    return
+            self._bpm_history.append(bpm_raw)
+            med_bpm = float(np.median(self._bpm_history))
+            self._bpm = 0.75 * self._bpm + 0.25 * med_bpm
+
+    def _update_phase(self) -> None:
+        if self._is_silent or self._confidence < 0.12 or len(self._osf) < int(2.5 * self.sr_env):
+            return
+
+        seg = np.array(self._osf, dtype=np.float32)
+        n_seg = len(seg)
+        period_frames = (60.0 / self._bpm) * self.sr_env
+        if period_frames < 4.0:
+            return
+
+        # Evaluate comb alignment over last ~2.5s for candidate phases theta in [0, 1)
+        # where theta = current fractional phase of the beat oscillator.
+        # Audio beats are expected at positions (n_seg - 1) - (m + theta) * period_frames.
+        n_bins = 32
+        thetas = np.linspace(0.0, 1.0, n_bins, endpoint=False)
+        max_beats = min(6, int((n_seg - 2) / period_frames))
+        if max_beats < 2:
+            return
+
+        comb_scores = np.zeros(n_bins, dtype=np.float32)
+        for bi, theta in enumerate(thetas):
+            total = 0.0
+            w_sum = 0.0
+            for m in range(max_beats):
+                pos = (n_seg - 1.0) - (m + theta) * period_frames
+                if pos < 0.0 or pos >= n_seg - 1.0:
+                    continue
+                i0 = int(pos)
+                frac = pos - i0
+                val = (1.0 - frac) * float(seg[i0]) + frac * float(seg[i0 + 1])
+                w = 0.85 ** m  # weight recent beats slightly more
+                total += w * val
+                w_sum += w
+            if w_sum > 0.0:
+                comb_scores[bi] = total / w_sum
+
+        best_bi = int(np.argmax(comb_scores))
+        # Parabolic refinement around circular bin index
+        y0 = float(comb_scores[(best_bi - 1) % n_bins])
+        y1 = float(comb_scores[best_bi])
+        y2 = float(comb_scores[(best_bi + 1) % n_bins])
+        denom = y0 - 2.0 * y1 + y2
+        delta = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-12 else 0.0
+        target_frac = ((best_bi + float(np.clip(delta, -0.5, 0.5))) / n_bins) % 1.0
+
+        cur_frac = self._beat_phase % 1.0
+        # Shortest signed wrap error in [-0.5, 0.5)
+        err = ((target_frac - cur_frac + 0.5) % 1.0) - 0.5
+
+        # Gain scales with confidence & peak sharpness; clamp per-update step so cat motion stays smooth
+        mean_c = float(np.mean(comb_scores)) + 1e-6
+        sharpness = float(np.clip((y1 / mean_c - 1.0) / 1.5, 0.1, 1.0))
+        gain = 0.22 * self._confidence * sharpness
+        max_step = 0.12 if abs(err) < 0.25 else 0.20
+        step = float(np.clip(gain * err, -max_step, max_step))
+        self._beat_phase += step
+
+    def reset_phase(self) -> None:
+        """Snap current fractional phase to 0 (useful for manual tap/re-sync)."""
+        with self._lock:
+            self._beat_phase = round(self._beat_phase)
+
+    def get_state(self, wall_time: float | None = None) -> BeatState:
+        """Return interpolated beat state for smooth 60fps rendering."""
+        now = time.monotonic() if wall_time is None else wall_time
+        with self._lock:
+            dt = max(0.0, min(0.25, now - self._last_update_wall))
+            phase = self._beat_phase
+            if not self._is_silent:
+                phase += dt * (self._bpm / 60.0)
+            return BeatState(
+                bpm=self._bpm,
+                beat_phase=phase,
+                confidence=self._confidence,
+                rms=self._rms,
+                is_silent=self._is_silent,
+            )
+
+
+class PipeWireAudioSource:
+    """Streams live system playback audio from PipeWire via pw-record into RealtimeBeatTracker."""
+
+    def __init__(
+        self,
+        tracker: RealtimeBeatTracker,
+        target: str | None = None,
+        capture_sink: bool = True,
+        latency_ms: int = 20,
+    ) -> None:
+        self.tracker = tracker
+        self.target = target
+        self.capture_sink = capture_sink
+        self.latency_ms = latency_ms
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._thread: threading.Thread | None = None
+        self._stop_evt = threading.Event()
+        self.error: str | None = None
+
+    def start(self) -> None:
+        cmd = [
+            "pw-record",
+            "--rate",
+            str(self.tracker.sr),
+            "--channels",
+            "1",
+            "--format",
+            "f32",
+            "--container",
+            "raw",
+            "--latency",
+            f"{self.latency_ms}ms",
+        ]
+        if self.capture_sink:
+            cmd += ["-P", "stream.capture.sink=true"]
+        if self.target:
+            cmd += ["--target", self.target]
+        cmd.append("-")
+
+        self._proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        self._stop_evt.clear()
+        self._thread = threading.Thread(target=self._reader_loop, daemon=True)
+        self._thread.start()
+
+    def _reader_loop(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        chunk_bytes = self.tracker.hop * 4 * 2  # ~23 ms of float32 mono
+        try:
+            while not self._stop_evt.is_set():
+                data = self._proc.stdout.read(chunk_bytes)
+                if not data:
+                    if self._proc.poll() is not None:
+                        err = self._proc.stderr.read().decode("utf-8", errors="replace").strip() if self._proc.stderr else ""
+                        if err:
+                            self.error = err
+                        break
+                    time.sleep(0.005)
+                    continue
+                n_floats = len(data) // 4
+                if n_floats > 0:
+                    samples = np.frombuffer(data[: n_floats * 4], dtype=np.float32)
+                    self.tracker.process_audio(samples)
+        except Exception as exc:
+            self.error = str(exc)
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        if self._proc is not None:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+            self._proc = None
+
+
+class FileAudioSource:
+    """Streams an audio file in real-time into RealtimeBeatTracker (optionally with playback via pw-play)."""
+
+    def __init__(self, tracker: RealtimeBeatTracker, audio_path: str | Path, play_audio: bool = True) -> None:
+        self.tracker = tracker
+        self.audio_path = Path(audio_path)
+        self.play_audio = play_audio
+        self._thread: threading.Thread | None = None
+        self._play_proc: subprocess.Popen[bytes] | None = None
+        self._stop_evt = threading.Event()
+        self.error: str | None = None
+
+    def start(self) -> None:
+        self._stop_evt.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        cmd = [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(self.audio_path),
+            "-ac",
+            "1",
+            "-ar",
+            str(self.tracker.sr),
+            "-f",
+            "f32le",
+            "-",
+        ]
+        try:
+            raw = subprocess.check_output(cmd)
+        except Exception as exc:
+            self.error = str(exc)
+            return
+
+        samples = np.frombuffer(raw, dtype=np.float32)
+        if self.play_audio:
+            try:
+                self._play_proc = subprocess.Popen(
+                    ["pw-play", "--rate", str(self.tracker.sr), "--channels", "1", "--format", "f32", "--raw", "-"],
+                    stdin=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                self._play_proc = None
+
+        chunk = self.tracker.hop * 2
+        t0 = time.monotonic()
+        idx = 0
+        while not self._stop_evt.is_set() and idx < len(samples):
+            seg = samples[idx : idx + chunk]
+            idx += len(seg)
+            self.tracker.process_audio(seg)
+            if self._play_proc is not None and self._play_proc.stdin is not None:
+                try:
+                    self._play_proc.stdin.write(seg.tobytes())
+                    self._play_proc.stdin.flush()
+                except (BrokenPipeError, OSError, ValueError):
+                    try:
+                        self._play_proc.stdin.close()
+                    except OSError:
+                        pass
+                    self._play_proc = None
+            target_t = t0 + idx / self.tracker.sr
+            sleep_s = target_t - time.monotonic()
+            if sleep_s > 0:
+                time.sleep(sleep_s)
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        if self._play_proc is not None:
+            if self._play_proc.stdin is not None:
+                try:
+                    self._play_proc.stdin.close()
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
+            self._play_proc.terminate()
+            try:
+                self._play_proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                self._play_proc.kill()
+            self._play_proc = None
+
+
+def evaluate_audio_file(audio_path: str | Path) -> list[tuple[float, BeatState]]:
+    """Run deterministic offline simulation of RealtimeBeatTracker on an audio file."""
+    tracker = RealtimeBeatTracker()
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-i",
+        str(audio_path),
+        "-ac",
+        "1",
+        "-ar",
+        str(tracker.sr),
+        "-f",
+        "f32le",
+        "-",
+    ]
+    raw = subprocess.check_output(cmd)
+    samples = np.frombuffer(raw, dtype=np.float32)
+    chunk = tracker.hop * 2
+    snapshots: list[tuple[float, BeatState]] = []
+    next_log = 2.0
+    for i in range(0, len(samples), chunk):
+        t = i / tracker.sr
+        state = tracker.process_audio(samples[i : i + chunk], wall_time=t)
+        if t >= next_log:
+            snapshots.append((t, state))
+            next_log += 2.0
+    return snapshots
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Evaluate real-time beat tracker on an audio file.")
+    parser.add_argument("audio", help="Path to audio file")
+    args = parser.parse_args()
+    snaps = evaluate_audio_file(args.audio)
+    for t, st in snaps[:20]:
+        print(
+            f"t={t:5.1f}s | BPM={st.bpm:6.2f} | phase={st.beat_phase:7.2f} "
+            f"| conf={st.confidence:.2f} | rms={st.rms:.4f} | silent={st.is_silent}"
+        )
