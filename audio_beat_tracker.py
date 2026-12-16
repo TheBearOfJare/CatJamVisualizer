@@ -30,8 +30,8 @@ class RealtimeBeatTracker:
         hop_size: int = 256,
         win_size: int = 1024,
         min_bpm: float = 65.0,
-        max_bpm: float = 175.0,
-        prior_bpm: float = 118.0,
+        max_bpm: float = 220.0,
+        prior_bpm: float = 120.0,
     ) -> None:
         self.sr = int(sample_rate)
         self.hop = int(hop_size)
@@ -40,37 +40,41 @@ class RealtimeBeatTracker:
 
         self.hann = np.hanning(self.win).astype(np.float32)
         freqs = np.fft.rfftfreq(self.win, 1.0 / self.sr)
-        self.b1 = (freqs >= 30.0) & (freqs < 160.0)
-        self.b2 = (freqs >= 160.0) & (freqs < 600.0)
-        self.b3 = (freqs >= 600.0) & (freqs < 5000.0)
+        self.b_kick = (freqs >= 30.0) & (freqs < 140.0)
+        self.b_lowmid = (freqs >= 140.0) & (freqs < 500.0)
+        self.b_mid = (freqs >= 500.0) & (freqs < 2500.0)
+        self.b_high = (freqs >= 2500.0) & (freqs < 7000.0)
 
         self.min_lag = max(2, int(round(self.sr_env * 60.0 / max_bpm)))
         self.max_lag = max(self.min_lag + 2, int(round(self.sr_env * 60.0 / min_bpm)))
         self.lags = np.arange(self.min_lag, self.max_lag + 1)
         bpms = 60.0 * self.sr_env / self.lags
-        self.tempo_prior = np.exp(-0.5 * (np.log2(bpms / prior_bpm) / 0.50) ** 2)
+        # Gentle tactus preference centered at 120 BPM (wide enough for 70-210 BPM)
+        self.tempo_prior = np.exp(-0.5 * (np.log2(bpms / prior_bpm) / 0.65) ** 2).astype(np.float32)
 
         self._pcm_buf = np.zeros(0, dtype=np.float32)
-        self._prev_bands = np.zeros(3, dtype=np.float32)
+        self._prev_log_spec = np.zeros(len(freqs), dtype=np.float32)
 
-        # ~10 seconds of onset envelope history
-        max_env = int(10.0 * self.sr_env)
+        # ~6 seconds of onset envelope history for responsive transitions
+        max_env = int(6.0 * self.sr_env)
         self._osf_raw = deque(maxlen=max_env)
         self._osf = deque(maxlen=max_env)
-        self._local_mean_win = int(0.5 * self.sr_env)
+        self._local_stat_win = int(0.9 * self.sr_env)
         self._env_frames_total = 0
 
         self._bpm = 120.0
         self._bpm_history: deque[float] = deque(maxlen=7)
+        self._transition_cands: deque[float] = deque(maxlen=5)
         self._beat_phase = 0.0
         self._confidence = 0.0
         self._rms = 0.0
+        self._slow_rms = 0.0
         self._silent_frames = 0
         self._is_silent = True
         self._last_update_wall = time.monotonic()
         self._lock = threading.Lock()
 
-        self._tempo_update_interval = max(8, int(0.22 * self.sr_env))
+        self._tempo_update_interval = max(8, int(0.20 * self.sr_env))
         self._phase_update_interval = max(4, int(0.08 * self.sr_env))
 
     def process_audio(self, samples: np.ndarray, wall_time: float | None = None) -> BeatState:
@@ -83,7 +87,6 @@ class RealtimeBeatTracker:
 
         with self._lock:
             self._pcm_buf = np.concatenate([self._pcm_buf, samples])
-            new_env_frames = 0
 
             while len(self._pcm_buf) >= self.win:
                 frame = self._pcm_buf[: self.win]
@@ -91,30 +94,35 @@ class RealtimeBeatTracker:
 
                 rms = float(np.sqrt(np.mean(frame * frame)))
                 self._rms = 0.85 * self._rms + 0.15 * rms
+                self._slow_rms = 0.992 * self._slow_rms + 0.008 * rms
                 if self._rms < 0.0025:
                     self._silent_frames += 1
                 else:
                     self._silent_frames = 0
                 self._is_silent = self._silent_frames > int(0.6 * self.sr_env)
 
+                # Bin-wise log-magnitude spectral flux (resists sustained muddy synths/reverb)
                 spec = np.abs(np.fft.rfft(frame * self.hann))
-                e1 = float(np.log1p(20.0 * spec[self.b1].mean()))
-                e2 = float(np.log1p(20.0 * spec[self.b2].mean()))
-                e3 = float(np.log1p(20.0 * spec[self.b3].mean()))
-                bands = np.array([e1, e2, e3], dtype=np.float32)
+                scale = 20.0 / max(0.015, self._slow_rms)
+                log_spec = np.log1p(scale * spec)
+                bin_flux = np.maximum(0.0, log_spec - self._prev_log_spec)
+                self._prev_log_spec = log_spec
 
-                diff = np.maximum(0.0, bands - self._prev_bands)
-                self._prev_bands = bands
-                raw_val = float(0.45 * diff[0] + 0.35 * diff[1] + 0.20 * diff[2])
+                raw_val = float(
+                    0.42 * bin_flux[self.b_kick].mean()
+                    + 0.26 * bin_flux[self.b_lowmid].mean()
+                    + 0.12 * bin_flux[self.b_mid].mean()
+                    + 0.20 * bin_flux[self.b_high].mean()
+                )
                 self._osf_raw.append(raw_val)
 
-                # Local adaptive mean subtraction
-                tail = list(self._osf_raw)[-self._local_mean_win :]
-                local_m = float(np.mean(tail)) if tail else 0.0
-                self._osf.append(max(0.0, raw_val - local_m))
+                # Adaptive local mean + std whitening so both quiet intros and dense drops normalize cleanly
+                tail = np.array(list(self._osf_raw)[-self._local_stat_win :], dtype=np.float32)
+                local_m = float(np.mean(tail))
+                local_sd = float(np.std(tail)) + 1e-4
+                self._osf.append(max(0.0, (raw_val - local_m) / local_sd))
 
                 self._env_frames_total += 1
-                new_env_frames += 1
 
                 # Advance oscillator by 1 envelope hop
                 dt_hop = self.hop / self.sr
@@ -140,9 +148,14 @@ class RealtimeBeatTracker:
             self._confidence *= 0.85
             return
 
-        seg = np.array(self._osf, dtype=np.float32)
-        seg_energy = float(np.std(seg))
-        if seg_energy < 1e-4:
+        # Use up to last 4.5s (reacts quickly after intro/drop transitions while holding ~6-15 beats)
+        win_len = min(len(self._osf), int(4.5 * self.sr_env))
+        seg = np.array(list(self._osf)[-win_len:], dtype=np.float32)
+        # Light 3-tap smoothing so fast 180-220 BPM transients don't miss by 1 hop
+        if len(seg) >= 5:
+            seg = 0.25 * np.roll(seg, 1) + 0.50 * seg + 0.25 * np.roll(seg, -1)
+
+        if float(np.std(seg)) < 1e-4:
             self._confidence *= 0.8
             return
 
@@ -156,12 +169,14 @@ class RealtimeBeatTracker:
             s = float(ac_norm[lag])
             if 2 * lag < len(ac_norm):
                 s += 0.35 * max(0.0, float(ac_norm[2 * lag]))
+            if 3 * lag < len(ac_norm):
+                s += 0.15 * max(0.0, float(ac_norm[3 * lag]))
             scores[i] = max(0.0, s) * self.tempo_prior[i]
 
         best_i = int(np.argmax(scores))
         peak_score = float(scores[best_i])
         mean_score = float(np.mean(scores)) + 1e-6
-        conf = float(np.clip((peak_score / mean_score - 1.2) / 2.5, 0.0, 1.0))
+        conf = float(np.clip((peak_score / mean_score - 1.15) / 2.2, 0.0, 1.0))
 
         # Parabolic sub-lag interpolation
         if 0 < best_i < len(scores) - 1:
@@ -173,34 +188,57 @@ class RealtimeBeatTracker:
             best_lag = float(self.lags[best_i])
 
         bpm_raw = 60.0 * self.sr_env / best_lag
-        self._confidence = 0.7 * self._confidence + 0.3 * conf
+        self._confidence = 0.65 * self._confidence + 0.35 * conf
 
-        if conf > 0.12:
-            # Hysteresis against sudden octave flips unless consistently strong
-            if len(self._bpm_history) >= 3:
-                med = float(np.median(self._bpm_history))
-                if abs(bpm_raw - med) > 0.25 * med and conf < 0.55:
-                    return
-            self._bpm_history.append(bpm_raw)
-            med_bpm = float(np.median(self._bpm_history))
-            self._bpm = 0.75 * self._bpm + 0.25 * med_bpm
+        if conf < 0.08:
+            return
+
+        # Transition-aware hysteresis: avoid single-fill glitches while allowing genuine
+        # intro->drop tempo switches to take over within ~0.7s.
+        if len(self._bpm_history) >= 3:
+            med = float(np.median(self._bpm_history))
+            rel_diff = abs(bpm_raw - med) / max(1.0, med)
+            is_octave_flip = abs(bpm_raw / med - 2.0) < 0.12 or abs(bpm_raw / med - 0.5) < 0.08
+            if rel_diff > 0.18:
+                self._transition_cands.append(bpm_raw)
+                needed = 4 if is_octave_flip else 3
+                if len(self._transition_cands) >= needed:
+                    recent = list(self._transition_cands)[-needed:]
+                    # Normalize octave-related candidates (e.g. 100/200 BPM) to the dominant octave
+                    anchor = float(np.median(recent))
+                    folded: list[float] = []
+                    for x in recent:
+                        cands = [x, 0.5 * x, 2.0 * x]
+                        folded.append(min(cands, key=lambda c: abs(c - anchor)))
+                    t_med = float(np.median(folded))
+                    if max(abs(x - t_med) / max(1.0, t_med) for x in folded) < 0.12:
+                        self._bpm_history.clear()
+                        self._bpm_history.extend(folded)
+                        self._transition_cands.clear()
+                        self._bpm = t_med
+                return
+
+        self._transition_cands.clear()
+        self._bpm_history.append(bpm_raw)
+        med_bpm = float(np.median(self._bpm_history))
+        self._bpm = 0.70 * self._bpm + 0.30 * med_bpm
 
     def _update_phase(self) -> None:
-        if self._is_silent or self._confidence < 0.12 or len(self._osf) < int(2.5 * self.sr_env):
+        if self._is_silent or self._confidence < 0.08 or len(self._osf) < int(2.2 * self.sr_env):
             return
 
         seg = np.array(self._osf, dtype=np.float32)
+        if len(seg) >= 5:
+            seg = 0.25 * np.roll(seg, 1) + 0.50 * seg + 0.25 * np.roll(seg, -1)
         n_seg = len(seg)
         period_frames = (60.0 / self._bpm) * self.sr_env
         if period_frames < 4.0:
             return
 
         # Evaluate comb alignment over last ~2.5s for candidate phases theta in [0, 1)
-        # where theta = current fractional phase of the beat oscillator.
-        # Audio beats are expected at positions (n_seg - 1) - (m + theta) * period_frames.
         n_bins = 32
         thetas = np.linspace(0.0, 1.0, n_bins, endpoint=False)
-        max_beats = min(6, int((n_seg - 2) / period_frames))
+        max_beats = min(5, int((n_seg - 2) / period_frames))
         if max_beats < 2:
             return
 
@@ -215,14 +253,13 @@ class RealtimeBeatTracker:
                 i0 = int(pos)
                 frac = pos - i0
                 val = (1.0 - frac) * float(seg[i0]) + frac * float(seg[i0 + 1])
-                w = 0.85 ** m  # weight recent beats slightly more
+                w = 0.82 ** m
                 total += w * val
                 w_sum += w
             if w_sum > 0.0:
                 comb_scores[bi] = total / w_sum
 
         best_bi = int(np.argmax(comb_scores))
-        # Parabolic refinement around circular bin index
         y0 = float(comb_scores[(best_bi - 1) % n_bins])
         y1 = float(comb_scores[best_bi])
         y2 = float(comb_scores[(best_bi + 1) % n_bins])
@@ -231,14 +268,13 @@ class RealtimeBeatTracker:
         target_frac = ((best_bi + float(np.clip(delta, -0.5, 0.5))) / n_bins) % 1.0
 
         cur_frac = self._beat_phase % 1.0
-        # Shortest signed wrap error in [-0.5, 0.5)
         err = ((target_frac - cur_frac + 0.5) % 1.0) - 0.5
 
-        # Gain scales with confidence & peak sharpness; clamp per-update step so cat motion stays smooth
         mean_c = float(np.mean(comb_scores)) + 1e-6
-        sharpness = float(np.clip((y1 / mean_c - 1.0) / 1.5, 0.1, 1.0))
-        gain = 0.22 * self._confidence * sharpness
-        max_step = 0.12 if abs(err) < 0.25 else 0.20
+        sharpness = float(np.clip((y1 / mean_c - 1.0) / 1.2, 0.15, 1.0))
+        eff_conf = max(0.25, self._confidence)
+        gain = 0.28 * eff_conf * sharpness
+        max_step = 0.14 if abs(err) < 0.25 else 0.22
         step = float(np.clip(gain * err, -max_step, max_step))
         self._beat_phase += step
 
