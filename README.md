@@ -47,4 +47,5 @@ Release zips for windows are also availible in the releases tab
 - **Left-drag**: Move the cat anywhere on screen (uses native Wayland/X11/Windows window move when supported)
 - **Scroll wheel**: Resize live
 - **Hover**: Reveal the live BPM & beat-lock indicator pill (or pass `--hud` to keep it visible)
-- **Right-click / System Tray icon**: Show/Hide, Click-Through mode, Tempo Multiplier (`0.5x` / `1.0x` / `2.0x`), Audio Sync Offset (`-40 ms`..`+150 ms`), Snap Beat Phase Now, Reset Position, Quit
+- **Keyboard (when cat is focused)**: `[` / `]` or `Left` / `Right` nudges audio latency compensation by `±10 ms` (`Ctrl`: `±2 ms`, `Shift`: `±50 ms`, `0`: reset to `0 ms`)
+- **Right-click / System Tray icon**: Show/Hide, Click-Through mode, Tempo Multiplier (`0.5x` / `1.0x` / `2.0x`), **Audio Latency → Open Live Sync Tuner...** (`-300 ms` to `+500 ms` slider & 1 ms spinbox; auto-detects **Wired** (`0 ms` default) vs **Bluetooth** (`170 ms` default) and saves your custom latency per profile in `~/.config/catjam-visualizer/config.json` / `%APPDATA%\CatJamVisualizer\config.json`), Snap Beat Phase Now, Reset Position, Quit

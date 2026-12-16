@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,7 @@ from .cat_analyzer import (
     phase_to_frame_float,
     sample_blended_frame,
 )
+from .config import OutputProfileMonitor, VisualizerConfig
 
 
 def render_headless_verification(
@@ -29,7 +31,8 @@ def render_headless_verification(
     width: int = 480,
     fps: float = 60.0,
     duration_sec: float = 16.0,
-    phase_offset_ms: float = 0.0,
+    audio_latency_ms: float = 0.0,
+    baseline_offset_ms: float = 170.0,
 ) -> None:
     """Render an offline verification MP4 over a dark checkerboard with BPM/beat HUD and audio."""
     rgba_loop = load_keyed_loop(analysis, target_width=width, premultiply=False)
@@ -105,7 +108,8 @@ def render_headless_verification(
             audio_idx = target_sample
 
         st = tracker.get_state(t)
-        offset_beats = (phase_offset_ms / 1000.0) * (st.bpm / 60.0)
+        advance_ms = baseline_offset_ms - audio_latency_ms
+        offset_beats = (advance_ms / 1000.0) * (st.bpm / 60.0)
         eff_phase = st.beat_phase + offset_beats
         if st.is_silent and analysis.upbeat_positions:
             fpos = float(analysis.upbeat_positions[0])
@@ -131,7 +135,28 @@ def render_headless_verification(
 def run_gui(analysis: CatAnalysis, args: argparse.Namespace) -> int:
     from PyQt6.QtCore import QPoint, QRect, Qt, QTimer
     from PyQt6.QtGui import QAction, QActionGroup, QColor, QFont, QIcon, QImage, QPainter, QPainterPath, QPixmap
-    from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
+    from PyQt6.QtWidgets import (
+        QApplication,
+        QCheckBox,
+        QDialog,
+        QHBoxLayout,
+        QLabel,
+        QMenu,
+        QPushButton,
+        QSlider,
+        QSpinBox,
+        QSystemTrayIcon,
+        QVBoxLayout,
+        QWidget,
+    )
+
+    cfg = VisualizerConfig.load(args.config)
+    if args.baseline_offset_ms is not None:
+        cfg.baseline_offset_ms = args.baseline_offset_ms
+
+    profile_monitor = OutputProfileMonitor(cfg)
+    profile_monitor.start()
+    detected_profile, detected_device = profile_monitor.get_current()
 
     rgba_loop = load_keyed_loop(analysis, target_width=args.width, premultiply=True)
     frame_h, frame_w = rgba_loop.shape[1], rgba_loop.shape[2]
@@ -165,8 +190,23 @@ def run_gui(analysis: CatAnalysis, args: argparse.Namespace) -> int:
             self.show_hud = args.hud
             self.hovering = False
             self.tempo_mult = 1.0
-            self.phase_offset_ms = args.phase_offset_ms
+            self.config = cfg
+            self.baseline_offset_ms = cfg.baseline_offset_ms
+            self.active_profile = detected_profile if cfg.auto_switch_profile else cfg.last_profile
+            self.active_device = detected_device
+            self._cli_latency_override = args.audio_latency_ms is not None
+            self.audio_latency_ms = (
+                args.audio_latency_ms
+                if args.audio_latency_ms is not None
+                else cfg.profiles.get(self.active_profile, 0.0)
+            )
+            self._hud_flash_until = 0.0
             self._drag_pos: QPoint | None = None
+            self._sync_dialog: QDialog | None = None
+            self._sync_slider: QSlider | None = None
+            self._sync_spin: QSpinBox | None = None
+            self._sync_profile_lbl: QLabel | None = None
+            self._sync_auto_chk: QCheckBox | None = None
 
             self._rest_frame = float(analysis.upbeat_positions[0]) if analysis.upbeat_positions else 0.0
             self._last_frame_pos = self._rest_frame
@@ -233,6 +273,19 @@ def run_gui(analysis: CatAnalysis, args: argparse.Namespace) -> int:
             self.set_cat_visible(not self.isVisible())
 
         def _on_tick(self) -> None:
+            if self.config.auto_switch_profile and not self._cli_latency_override:
+                prof, dev = profile_monitor.get_current()
+                if prof != self.active_profile or dev != self.active_device:
+                    changed_prof = prof != self.active_profile
+                    self.active_profile = prof
+                    self.active_device = dev
+                    if changed_prof:
+                        self.audio_latency_ms = self.config.profiles.get(prof, 0.0)
+                        self.config.last_profile = prof
+                        self.config.save(args.config)
+                        self._hud_flash_until = time.monotonic() + 2.5
+                    self._refresh_sync_dialog()
+
             st = tracker.get_state()
             self._status_bpm = st.bpm * self.tempo_mult
             self._status_conf = st.confidence
@@ -244,7 +297,8 @@ def run_gui(analysis: CatAnalysis, args: argparse.Namespace) -> int:
                 self._last_frame_pos = (self._last_frame_pos + 0.12 * diff) % m
                 self._beat_flash *= 0.85
             else:
-                offset_beats = (self.phase_offset_ms / 1000.0) * (st.bpm / 60.0)
+                advance_ms = self.baseline_offset_ms - self.audio_latency_ms
+                offset_beats = (advance_ms / 1000.0) * (st.bpm / 60.0)
                 eff_phase = (st.beat_phase + offset_beats) * self.tempo_mult
                 cur_int = int(np.floor(eff_phase))
                 if cur_int != self._last_int_beat:
@@ -278,13 +332,15 @@ def run_gui(analysis: CatAnalysis, args: argparse.Namespace) -> int:
             )
             painter.drawImage(self.rect(), img)
 
-            if self.show_hud or self.hovering:
+            if self.show_hud or self.hovering or time.monotonic() < self._hud_flash_until:
                 self._draw_hud(painter)
             painter.end()
 
         def _draw_hud(self, painter: QPainter) -> None:
             w, h = self.width(), self.height()
-            pill_w = min(200, max(140, w - 20))
+            prof_tag = "BT" if self.active_profile == "bluetooth" else "Wired"
+            lat_suffix = f" · {prof_tag} {self.audio_latency_ms:+.0f}ms"
+            pill_w = min(255, max(165, w - 20))
             pill_h = 26
             x = max(8, (w - pill_w) // 2)
             y = h - pill_h - 8
@@ -306,11 +362,164 @@ def run_gui(analysis: CatAnalysis, args: argparse.Namespace) -> int:
             if source.error:
                 label = "Audio Err (see console)"
             elif self._is_silent:
-                label = "Waiting for audio..."
+                label = f"Waiting...{lat_suffix}"
             else:
                 lock = "LOCK" if self._status_conf > 0.4 else "SYNC"
-                label = f"{self._status_bpm:5.1f} BPM · {lock}"
+                label = f"{self._status_bpm:5.1f} BPM · {lock}{lat_suffix}"
             painter.drawText(rect.adjusted(26, 0, -8, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
+
+        def _refresh_sync_dialog(self) -> None:
+            val_int = int(round(self.audio_latency_ms))
+            if self._sync_slider is not None and self._sync_slider.value() != val_int:
+                self._sync_slider.blockSignals(True)
+                self._sync_slider.setValue(val_int)
+                self._sync_slider.blockSignals(False)
+            if self._sync_spin is not None and self._sync_spin.value() != val_int:
+                self._sync_spin.blockSignals(True)
+                self._sync_spin.setValue(val_int)
+                self._sync_spin.blockSignals(False)
+            if self._sync_profile_lbl is not None:
+                prof_name = "Bluetooth" if self.active_profile == "bluetooth" else "Wired"
+                dev_str = f" ({self.active_device})" if self.active_device else ""
+                self._sync_profile_lbl.setText(f"Active profile: <b>{prof_name}</b>{dev_str}")
+            if self._sync_auto_chk is not None:
+                self._sync_auto_chk.blockSignals(True)
+                self._sync_auto_chk.setChecked(self.config.auto_switch_profile)
+                self._sync_auto_chk.blockSignals(False)
+
+        def set_active_profile(self, profile: str, remember_device: bool = True) -> None:
+            if profile not in ("wired", "bluetooth"):
+                return
+            self._cli_latency_override = False
+            self.active_profile = profile
+            if remember_device and self.active_device:
+                self.config.device_overrides[self.active_device] = profile
+            self.audio_latency_ms = self.config.profiles.get(profile, 0.0)
+            self.config.last_profile = profile
+            self.config.save(args.config)
+            self._hud_flash_until = time.monotonic() + 2.5
+            self._refresh_sync_dialog()
+            self.update()
+
+        def set_auto_switch_profile(self, enabled: bool) -> None:
+            self.config.auto_switch_profile = enabled
+            if enabled:
+                prof, dev = profile_monitor.get_current()
+                self.active_profile = prof
+                self.active_device = dev
+                self.audio_latency_ms = self.config.profiles.get(prof, 0.0)
+                self.config.last_profile = prof
+            self.config.save(args.config)
+            self._refresh_sync_dialog()
+            self.update()
+
+        def set_audio_latency_ms(self, val_ms: float) -> None:
+            clamped = float(np.clip(round(val_ms), -300.0, 500.0))
+            self._cli_latency_override = False
+            self.audio_latency_ms = clamped
+            self.config.profiles[self.active_profile] = clamped
+            self.config.last_profile = self.active_profile
+            self.config.save(args.config)
+            self._hud_flash_until = time.monotonic() + 2.0
+            self._refresh_sync_dialog()
+            self.update()
+
+        def open_sync_tuner(self) -> None:
+            if self._sync_dialog is not None:
+                self._refresh_sync_dialog()
+                self._sync_dialog.show()
+                self._sync_dialog.raise_()
+                self._sync_dialog.activateWindow()
+                return
+
+            dlg = QDialog(self)
+            dlg.setWindowTitle("CatJam Audio Sync Tuner")
+            dlg.setWindowFlags(dlg.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+            layout = QVBoxLayout(dlg)
+
+            prof_lbl = QLabel(dlg)
+            layout.addWidget(prof_lbl)
+
+            auto_chk = QCheckBox("Auto-switch profile when output switches (Wired / Bluetooth)", dlg)
+            auto_chk.setChecked(self.config.auto_switch_profile)
+            auto_chk.toggled.connect(self.set_auto_switch_profile)
+            layout.addWidget(auto_chk)
+
+            prof_btns = QHBoxLayout()
+            btn_wired = QPushButton("Use Wired Profile", dlg)
+            btn_wired.clicked.connect(lambda: self.set_active_profile("wired"))
+            btn_bt = QPushButton("Use Bluetooth Profile", dlg)
+            btn_bt.clicked.connect(lambda: self.set_active_profile("bluetooth"))
+            prof_btns.addWidget(btn_wired)
+            prof_btns.addWidget(btn_bt)
+            layout.addLayout(prof_btns)
+
+            info = QLabel(
+                "Changes save automatically to the active profile (Wired or Bluetooth) for next launch."
+            )
+            info.setWordWrap(True)
+            layout.addWidget(info)
+
+            row = QHBoxLayout()
+            slider = QSlider(Qt.Orientation.Horizontal, dlg)
+            slider.setRange(-300, 500)
+            slider.setSingleStep(5)
+            slider.setPageStep(25)
+            slider.setValue(int(round(self.audio_latency_ms)))
+
+            spin = QSpinBox(dlg)
+            spin.setRange(-300, 500)
+            spin.setSingleStep(5)
+            spin.setSuffix(" ms")
+            spin.setValue(int(round(self.audio_latency_ms)))
+
+            slider.valueChanged.connect(lambda v: self.set_audio_latency_ms(float(v)))
+            spin.valueChanged.connect(lambda v: self.set_audio_latency_ms(float(v)))
+
+            row.addWidget(slider, 1)
+            row.addWidget(spin)
+            layout.addLayout(row)
+
+            presets = QHBoxLayout()
+            for label, val in [("0ms (Wired def)", 0), ("+100ms", 100), ("+170ms (BT def)", 170), ("+200ms", 200)]:
+                btn = QPushButton(label, dlg)
+                btn.clicked.connect(lambda _, v=val: self.set_audio_latency_ms(float(v)))
+                presets.addWidget(btn)
+            layout.addLayout(presets)
+
+            nudge = QHBoxLayout()
+            for delta in (-25, -5, -1, 1, 5, 25):
+                btn = QPushButton(f"{delta:+d}ms", dlg)
+                btn.clicked.connect(lambda _, d=delta: self.set_audio_latency_ms(self.audio_latency_ms + d))
+                nudge.addWidget(btn)
+            layout.addLayout(nudge)
+
+            self._sync_dialog = dlg
+            self._sync_slider = slider
+            self._sync_spin = spin
+            self._sync_profile_lbl = prof_lbl
+            self._sync_auto_chk = auto_chk
+            self._refresh_sync_dialog()
+            dlg.resize(430, 230)
+            dlg.show()
+
+        def keyPressEvent(self, event) -> None:  # noqa: N802
+            mods = event.modifiers()
+            step = 50.0 if (mods & Qt.KeyboardModifier.ShiftModifier) else (
+                2.0 if (mods & Qt.KeyboardModifier.ControlModifier) else 10.0
+            )
+            key = event.key()
+            if key in (Qt.Key.Key_Left, Qt.Key.Key_BracketLeft):
+                self.set_audio_latency_ms(self.audio_latency_ms - step)
+                event.accept()
+            elif key in (Qt.Key.Key_Right, Qt.Key.Key_BracketRight):
+                self.set_audio_latency_ms(self.audio_latency_ms + step)
+                event.accept()
+            elif key == Qt.Key.Key_0:
+                self.set_audio_latency_ms(0.0)
+                event.accept()
+            else:
+                super().keyPressEvent(event)
 
         def enterEvent(self, event) -> None:  # noqa: N802
             if not self._click_through:
@@ -387,17 +596,43 @@ def run_gui(analysis: CatAnalysis, args: argparse.Namespace) -> int:
                 mult_grp.addAction(a)
                 mult_menu.addAction(a)
 
-            lat_menu = menu.addMenu("Audio Sync Offset")
+            prof_label = "BT" if self.active_profile == "bluetooth" else "Wired"
+            lat_menu = menu.addMenu(f"Audio Latency ({prof_label}: {self.audio_latency_ms:+.0f} ms)")
+            act_tune = QAction("Open Live Sync Tuner...", menu)
+            act_tune.triggered.connect(self.open_sync_tuner)
+            lat_menu.addAction(act_tune)
+
+            act_auto = QAction("Auto-Detect Wired / Bluetooth", menu, checkable=True, checked=self.config.auto_switch_profile)
+            act_auto.toggled.connect(self.set_auto_switch_profile)
+            lat_menu.addAction(act_auto)
+
+            prof_grp = QActionGroup(menu)
+            wired_val = self.config.profiles.get("wired", 0.0)
+            bt_val = self.config.profiles.get("bluetooth", 170.0)
+            for label, pkey in [(f"Wired Profile ({wired_val:+.0f} ms)", "wired"), (f"Bluetooth Profile ({bt_val:+.0f} ms)", "bluetooth")]:
+                a = QAction(label, menu, checkable=True, checked=(self.active_profile == pkey))
+                a.triggered.connect(lambda _, p=pkey: self.set_active_profile(p))
+                prof_grp.addAction(a)
+                lat_menu.addAction(a)
+
+            lat_menu.addSeparator()
             lat_grp = QActionGroup(menu)
             for label, ms in [
-                ("-40 ms", -40.0),
-                ("0 ms (Wired)", 0.0),
+                ("-50 ms", -50.0),
+                ("0 ms", 0.0),
                 ("+50 ms", 50.0),
-                ("+150 ms (Bluetooth)", 150.0),
+                ("+100 ms", 100.0),
+                ("+170 ms", 170.0),
+                ("+200 ms", 200.0),
             ]:
-                a = QAction(label, menu, checkable=True, checked=abs(self.phase_offset_ms - ms) < 1e-3)
-                a.triggered.connect(lambda _, off=ms: setattr(self, "phase_offset_ms", off))
+                a = QAction(label, menu, checkable=True, checked=abs(self.audio_latency_ms - ms) < 1e-3)
+                a.triggered.connect(lambda _, off=ms: self.set_audio_latency_ms(off))
                 lat_grp.addAction(a)
+                lat_menu.addAction(a)
+            lat_menu.addSeparator()
+            for delta in (-25.0, -10.0, 10.0, 25.0):
+                a = QAction(f"Nudge {delta:+.0f} ms", menu)
+                a.triggered.connect(lambda _, d=delta: self.set_audio_latency_ms(self.audio_latency_ms + d))
                 lat_menu.addAction(a)
 
             act_resync = QAction("Snap Beat Phase Now", menu)
@@ -459,6 +694,7 @@ def run_gui(analysis: CatAnalysis, args: argparse.Namespace) -> int:
     ret = app.exec()
     if tray is not None:
         tray.hide()
+    profile_monitor.stop()
     source.stop()
     if source.error:
         print(f"Audio source error: {source.error}", file=sys.stderr)
@@ -472,7 +708,21 @@ def main() -> int:
     parser.add_argument("--target", type=str, default=None, help="Optional PipeWire node or Windows audio device name")
     parser.add_argument("--width", type=int, default=380, help="Overlay width in pixels (scroll wheel resizes live)")
     parser.add_argument("--fps", type=float, default=60.0, help="Render framerate")
-    parser.add_argument("--phase-offset-ms", type=float, default=0.0, help="Audio latency compensation in ms")
+    parser.add_argument(
+        "--audio-latency-ms",
+        "--phase-offset-ms",
+        dest="audio_latency_ms",
+        type=float,
+        default=None,
+        help="Override external output audio latency in ms for this session",
+    )
+    parser.add_argument(
+        "--baseline-offset-ms",
+        type=float,
+        default=None,
+        help="Internal phase advance in ms for 0ms-latency calibration (default: 170.0)",
+    )
+    parser.add_argument("--config", type=Path, default=None, help="Optional path to config.json")
     parser.add_argument("--hud", action="store_true", help="Always show BPM HUD pill (otherwise shown on hover)")
     parser.add_argument("--no-blend", action="store_true", help="Disable inter-frame blending")
     parser.add_argument("--no-tray", action="store_true", help="Disable system tray icon")
@@ -498,7 +748,8 @@ def main() -> int:
             width=args.width,
             fps=args.fps,
             duration_sec=args.render_duration,
-            phase_offset_ms=args.phase_offset_ms,
+            audio_latency_ms=args.audio_latency_ms if args.audio_latency_ms is not None else 0.0,
+            baseline_offset_ms=args.baseline_offset_ms if args.baseline_offset_ms is not None else 170.0,
         )
         print(f"Saved headless verification video to {args.render_test}")
         return 0
